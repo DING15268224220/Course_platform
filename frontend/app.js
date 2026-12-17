@@ -4,6 +4,16 @@ const state = {
   csrfToken: null,
   projectId: Number(localStorage.getItem("activeProject")) || null,
   sidebarCollapsed: localStorage.getItem("sidebarCollapsed") === "true",
+  adminLogs: null,
+  adminLogsLoading: false,
+  adminLogsFilters: {
+    project_id: "",
+    user_id: "",
+    action: "",
+    keyword: "",
+    start_date: "",
+    end_date: "",
+  },
 };
 
 const pages = {
@@ -136,6 +146,16 @@ function showApp() {
 async function showLogin(message = "") {
   state.data = null;
   state.csrfToken = null;
+  state.adminLogs = null;
+  state.adminLogsLoading = false;
+  state.adminLogsFilters = {
+    project_id: "",
+    user_id: "",
+    action: "",
+    keyword: "",
+    start_date: "",
+    end_date: "",
+  };
   document.querySelector("#app-shell").hidden = true;
   document.querySelector("#login-screen").hidden = false;
   const passwordInput = document.querySelector("#login-password");
@@ -171,6 +191,9 @@ async function load({ quiet = false } = {}) {
     const query = state.projectId ? "?project_id=" + state.projectId : "";
     state.data = await api("/api/bootstrap" + query);
     state.csrfToken = state.data.csrf_token;
+    if (state.data.current_user && state.data.current_user.role === "admin") {
+      state.adminLogs = null;
+    }
     state.projectId = state.data.active_project_id;
     if (state.projectId) localStorage.setItem("activeProject", String(state.projectId));
     showApp();
@@ -216,6 +239,24 @@ function renderShell() {
   document.querySelector("#user-name").textContent = user.name;
   document.querySelector("#user-role").textContent = roleName(user.role) + " · 已安全登录";
   document.querySelector("#user-avatar").textContent = initials(user.name);
+  let changePasswordBtn = document.querySelector("#change-password-btn");
+  if (!changePasswordBtn) {
+    changePasswordBtn = document.createElement("button");
+    changePasswordBtn.id = "change-password-btn";
+    changePasswordBtn.type = "button";
+    changePasswordBtn.className = "button ghost small";
+    changePasswordBtn.dataset.action = "change-password";
+    changePasswordBtn.textContent = "修改密码";
+    const logoutBtn = document.querySelector("#logout-btn");
+    if (logoutBtn && logoutBtn.parentElement) {
+      logoutBtn.parentElement.insertBefore(changePasswordBtn, logoutBtn);
+    } else {
+      const userRole = document.querySelector("#user-role");
+      if (userRole && userRole.parentElement) {
+        userRole.parentElement.appendChild(changePasswordBtn);
+      }
+    }
+  }
   const p = project();
   const courseName = p?.course_name || state.data.courses?.[0]?.name || "课程工作台";
   const term = p?.term || state.data.courses?.[0]?.term || "当前学期";
@@ -242,6 +283,16 @@ function render() {
   const current = pages[state.page];
   content.innerHTML = '<header class="content-heading"><div><h1>' + esc(current.label === "工作台概览" ? "课程项目工作台" : current.label) + '</h1><p>' + esc(current.description) + '</p></div><span class="content-date">当前学期 · 实时数据</span></header>' + renderer();
   bindActions();
+  if (
+    state.page === "logs"
+    && state.data
+    && state.data.current_user
+    && state.data.current_user.role === "admin"
+    && !state.adminLogs
+    && !state.adminLogsLoading
+  ) {
+    loadAdminLogs(1);
+  }
 }
 
 function statCard(label, value, suffix, description, iconName, tone = "", progress = null) {
@@ -489,12 +540,24 @@ function projectsPage() {
             + '<div class="deadline-block"><span>组队截止 / 项目截止</span><strong>' + fmt(item.team_deadline).slice(5) + ' · ' + fmt(item.overall_deadline).slice(5) + '</strong></div>' 
             + (user.role === "teacher" && !item.grades_published ? '<button class="button ghost small" data-action="edit-weights" data-id="' + item.id + '" type="button">' + icon("edit") + '<span>修改权重</span></button>' : '')
             + (user.role === "teacher" && !item.grades_published ? '<button class="button ghost small" data-action="add-iteration" data-id="' + item.id + '" type="button">' + icon("plus") + '<span>新增迭代</span></button>' : '')
+            + (["teacher", "admin"].includes(user.role) && !item.grades_published ? '<button class="button ghost small" data-action="edit-project-time" data-id="' + item.id + '" type="button">' + icon("edit") + '<span>修改时间</span></button>' : '')
             + (user.role === "teacher" && item.status === "draft" ? '<button class="button secondary small" data-action="publish-project" data-id="' + item.id + '" type="button">确认发布</button>' : '')
             + (item.id !== state.data.active_project_id ? '<button class="button secondary small" data-action="select-project" data-id="' + item.id + '" type="button">切换到此项目</button>' : '<span class="tag green">当前项目</span>')
           + '</div>' 
         + '</div>' 
         + '<div class="weight-top-gap">' + weightPanel(item) + '</div>'
-        + '<div class="phase-list phase-top-gap">' + item.iterations.map((phase) => '<div class="phase-item"><i class="phase-marker"></i><div class="phase-copy"><strong>' + esc(phase.name) + '</strong><span>' + esc(phase.requirements) + '</span></div><time class="phase-date">' + fmt(phase.deadline) + '</time></div>').join("") + "</div>"
+        + '<div class="phase-list phase-top-gap">' + item.iterations.map((phase) =>
+            '<div class="phase-item"><i class="phase-marker"></i>'
+            + '<div class="phase-copy"><strong>' + esc(phase.name)
+            + (phase.extension_count ? ' <span class="tag amber">已延期 ' + phase.extension_count + ' 次</span>' : '')
+            + '</strong><span>' + esc(phase.requirements) + '</span></div>'
+            + '<div class="card-actions">'
+            + '<time class="phase-date">' + fmt(phase.deadline) + '</time>'
+            + (["teacher", "admin"].includes(user.role) && !item.grades_published
+              ? '<button class="button ghost small" type="button" data-action="extend-iteration" data-id="' + phase.id + '" data-name="' + esc(phase.name) + '" data-deadline="' + esc(phase.deadline) + '">延长截止</button>'
+              : '')
+            + '</div></div>'
+          ).join("") + "</div>"
       + '</div>'
     ).join("")
     + "</section>";
@@ -619,15 +682,168 @@ function gradeTeamCard(item, user) {
   return '<article class="grade-team-card"><div class="grade-team-top"><div><h3>' + esc(item.team_name) + '</h3><span class="subtle">' + (item.total === null ? "仍有评分待录入" : "成绩构成完整") + '</span></div><strong class="grade-total">' + (item.total ?? "—") + '</strong></div><div class="composition"><i class="part-peer ' + (item.peer_score === null ? "missing" : "") + '"></i><i class="part-process ' + (item.process_score === null ? "missing" : "") + '"></i><i class="part-final ' + (item.final_score === null ? "missing" : "") + '"></i></div><div class="legend"><span>互评 ' + (item.peer_score ?? "—") + '</span><span>过程 ' + (item.process_score ?? "—") + '</span><span>终评 ' + (item.final_score ?? "—") + '</span></div><div class="card-actions top-gap">' + buttons + "</div></article>";
 }
 
+async function loadAdminLogs(page = 1) {
+  if (state.adminLogsLoading) return;
+  state.adminLogsLoading = true;
+
+  try {
+    const params = new URLSearchParams();
+    params.set("page", String(page || 1));
+    params.set("page_size", "20");
+
+    const filters = state.adminLogsFilters || {};
+    Object.keys(filters).forEach((key) => {
+      if (filters[key]) params.set(key, filters[key]);
+    });
+
+    const data = await api("/api/admin/audit-logs?" + params.toString());
+    state.adminLogs = data;
+
+    if (state.page === "logs" && state.data && state.data.current_user.role === "admin") {
+      render();
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      await showLogin("登录状态已失效，请重新登录");
+    } else {
+      toast(error.message, true);
+    }
+  } finally {
+    state.adminLogsLoading = false;
+  }
+}
+
 function logsPage() {
+  const user = state.data.current_user;
+
+  if (user.role === "admin") {
+    const adminActions = '<div class="card-actions">'
+      + '<button class="button ghost small" data-action="verify-audit" type="button">校验审计链</button>'
+      + '<button class="button secondary small" data-action="backup-database" type="button">立即备份</button>'
+      + '</div>';
+
+    if (!state.adminLogs) {
+      return '<section class="card"><div class="card-head"><div class="card-title"><span class="section-icon">'
+        + icon("log") + '</span><div><h2>全局操作审计</h2><p class="subtle">管理员可查看所有用户、所有项目及系统级操作记录</p></div></div>'
+        + adminActions + '</div>'
+        + emptyState("正在加载全局操作记录", "请稍候…", "log")
+        + '</section>';
+    }
+
+    const data = state.adminLogs;
+    const f = state.adminLogsFilters || {};
+    const items = data.items || [];
+
+    const projectOptions = '<option value="">全部项目</option>'
+      + '<option value="none" ' + (f.project_id === "none" ? "selected" : "") + '>系统级操作（无项目）</option>'
+      + (data.projects || []).map((item) =>
+          '<option value="' + item.id + '" '
+          + (String(f.project_id) === String(item.id) ? "selected" : "")
+          + '>' + esc(item.title) + '</option>'
+        ).join("");
+
+    const userOptions = '<option value="">全部用户</option>'
+      + (data.users || []).map((item) =>
+          '<option value="' + item.id + '" '
+          + (String(f.user_id) === String(item.id) ? "selected" : "")
+          + '>' + esc(item.name) + ' · ' + roleName(item.role) + '</option>'
+        ).join("");
+
+    const actionOptions = '<option value="">全部动作</option>'
+      + (data.actions || []).map((item) =>
+          '<option value="' + esc(item.action) + '" '
+          + (f.action === item.action ? "selected" : "")
+          + '>' + esc(item.action) + '</option>'
+        ).join("");
+
+    const filterHtml = '<div class="form-grid admin-log-filters spaced">'
+      + '<div class="field"><label for="admin-log-project">项目</label><select id="admin-log-project">' + projectOptions + '</select></div>'
+      + '<div class="field"><label for="admin-log-user">用户</label><select id="admin-log-user">' + userOptions + '</select></div>'
+      + '<div class="field"><label for="admin-log-action">动作</label><select id="admin-log-action">' + actionOptions + '</select></div>'
+      + '<div class="field"><label for="admin-log-keyword">关键词</label><input id="admin-log-keyword" value="' + esc(f.keyword || "") + '" placeholder="操作详情 / 实体编号"></div>'
+      + '<div class="field"><label for="admin-log-start">开始日期</label><input id="admin-log-start" type="date" value="' + esc(f.start_date || "") + '"></div>'
+      + '<div class="field"><label for="admin-log-end">结束日期</label><input id="admin-log-end" type="date" value="' + esc(f.end_date || "") + '"></div>'
+      + '<div class="field full"><div class="card-actions">'
+      + '<button class="button" type="button" data-action="admin-log-filter">筛选</button>'
+      + '<button class="button ghost" type="button" data-action="admin-log-reset">重置</button>'
+      + '</div></div>'
+      + '</div>';
+
+    const listHtml = items.length
+      ? '<div class="audit-list">' + items.map((item) => {
+          const kind = item.action === "score" ? "score-log" : item.action === "export" ? "export-log" : "";
+          const markerIcon = item.action === "score"
+            ? "grade"
+            : item.action === "export"
+              ? "download"
+              : item.action === "submit"
+                ? "upload"
+                : item.action === "change_password"
+                  ? "lock"
+                  : item.action === "login"
+                    ? "users"
+                    : "activity";
+
+          const projectLabel = item.project_title
+            ? item.project_title
+            : (item.project_id ? "项目 #" + item.project_id : "系统级");
+
+          return '<article class="audit-item">'
+            + '<span class="audit-marker ' + kind + '">' + icon(markerIcon) + '</span>'
+            + '<div class="audit-copy"><strong>' + esc(item.detail) + '</strong>'
+            + '<span>' + esc(item.user_name) + ' · ' + roleName(item.user_role)
+            + ' · ' + esc(item.action)
+            + ' · ' + esc(item.entity) + ' #' + esc(item.entity_id)
+            + ' · ' + esc(projectLabel) + '</span></div>'
+            + '<time class="audit-time">' + fmt(item.created_at) + '</time></article>';
+        }).join("") + '</div>'
+      : emptyState("没有符合条件的操作记录", "请调整筛选条件后重试。", "log");
+
+    const totalPages = Math.max(1, data.total_pages || 1);
+    const pager = '<div class="card-actions spaced admin-log-pager">'
+      + '<button class="button ghost small" type="button" data-action="admin-log-page" data-page="'
+      + Math.max(1, data.page - 1) + '" ' + (data.page <= 1 ? "disabled" : "") + '>上一页</button>'
+      + '<span class="tag">第 ' + data.page + ' / ' + totalPages + ' 页 · 共 ' + data.total + ' 条</span>'
+      + '<button class="button ghost small" type="button" data-action="admin-log-page" data-page="'
+      + Math.min(totalPages, data.page + 1) + '" ' + (data.page >= totalPages ? "disabled" : "") + '>下一页</button>'
+      + '</div>';
+
+    return '<section class="card"><div class="card-head"><div class="card-title">'
+      + '<span class="section-icon">' + icon("log") + '</span>'
+      + '<div><h2>全局操作审计</h2><p class="subtle">管理员可查看所有用户、所有项目及系统级操作记录，支持筛选和分页</p></div>'
+      + '</div>' + adminActions + '</div>'
+      + filterHtml
+      + listHtml
+      + pager
+      + '</section>';
+  }
+
   const logs = state.data.logs || [];
-  const adminActions = state.data.current_user.role === "admin" ? '<div class="card-actions"><button class="button ghost small" data-action="verify-audit">校验审计链</button><button class="button secondary small" data-action="backup-database">立即备份</button></div>' : '<span class="tag">' + logs.length + ' 条记录</span>';
-  return '<section class="card"><div class="card-head"><div class="card-title"><span class="section-icon">' + icon("log") + '</span><div><h2>过程审计日志</h2><p class="subtle">关键操作使用 SHA-256 哈希链留痕，可检测异常篡改</p></div></div>' + adminActions + '</div>'
-    + (logs.length ? '<div class="audit-list">' + logs.map((item) => {
-      const kind = item.action === "score" ? "score-log" : item.action === "export" ? "export-log" : "";
-      const markerIcon = item.action === "score" ? "grade" : item.action === "export" ? "download" : item.action === "submit" ? "upload" : "activity";
-      return '<article class="audit-item"><span class="audit-marker ' + kind + '">' + icon(markerIcon) + '</span><div class="audit-copy"><strong>' + esc(item.detail) + '</strong><span>' + esc(item.user_name) + ' · ' + esc(item.action) + ' · ' + esc(item.entity) + " #" + esc(item.entity_id) + '</span></div><time class="audit-time">' + fmt(item.created_at) + "</time></article>";
-    }).join("") + "</div>" : emptyState("暂无日志", "关键操作完成后会自动写入这里。", "log"))
+  const adminActions = '<span class="tag">' + logs.length + ' 条记录</span>';
+
+  return '<section class="card"><div class="card-head"><div class="card-title">'
+    + '<span class="section-icon">' + icon("log") + '</span>'
+    + '<div><h2>过程审计日志</h2><p class="subtle">关键操作使用 SHA-256 哈希链留痕，可检测异常篡改</p></div>'
+    + '</div>' + adminActions + '</div>'
+    + (logs.length
+      ? '<div class="audit-list">' + logs.map((item) => {
+          const kind = item.action === "score" ? "score-log" : item.action === "export" ? "export-log" : "";
+          const markerIcon = item.action === "score"
+            ? "grade"
+            : item.action === "export"
+              ? "download"
+              : item.action === "submit"
+                ? "upload"
+                : "activity";
+
+          return '<article class="audit-item">'
+            + '<span class="audit-marker ' + kind + '">' + icon(markerIcon) + '</span>'
+            + '<div class="audit-copy"><strong>' + esc(item.detail) + '</strong>'
+            + '<span>' + esc(item.user_name) + ' · ' + esc(item.action)
+            + ' · ' + esc(item.entity) + " #" + esc(item.entity_id) + '</span></div>'
+            + '<time class="audit-time">' + fmt(item.created_at) + "</time></article>";
+        }).join("") + "</div>"
+      : emptyState("暂无日志", "关键操作完成后会自动写入这里。", "log"))
     + "</section>";
 }
 
@@ -702,7 +918,63 @@ function bindActions() {
       const action = button.dataset.action;
       const p = project();
       try {
-        if (action === "new-course") {
+        if (action === "change-password") {
+          openModal("修改登录密码", "修改成功后下次登录请使用新密码；修改操作会写入审计日志", formHtml(
+            '<div class="field full"><label class="required" for="f-old-password">原密码</label><input id="f-old-password" type="password" autocomplete="current-password"></div>'
+            + '<div class="field full"><label class="required" for="f-new-password">新密码</label><input id="f-new-password" type="password" autocomplete="new-password"><span class="field-help">长度 6—64 位，且不能与原密码相同</span></div>'
+            + '<div class="field full"><label class="required" for="f-confirm-password">确认新密码</label><input id="f-confirm-password" type="password" autocomplete="new-password"></div>',
+            "保存新密码"
+          ));
+          document.querySelector("#modal-submit").onclick = (event) => runBusy(event.currentTarget, async () => {
+            try {
+              const oldPassword = requiredValue("f-old-password", "请输入原密码");
+              const newPassword = requiredValue("f-new-password", "请输入新密码");
+              const confirmPassword = requiredValue("f-confirm-password", "请再次输入新密码");
+              if (newPassword.length < 6 || newPassword.length > 64) throw new Error("新密码长度必须为 6—64 位");
+              if (newPassword !== confirmPassword) throw new Error("两次输入的新密码不一致");
+              if (newPassword === oldPassword) throw new Error("新密码不能与原密码相同");
+              await api("/api/change-password", {
+                method: "POST",
+                body: JSON.stringify({
+                  old_password: oldPassword,
+                  new_password: newPassword,
+                  confirm_password: confirmPassword,
+                }),
+              });
+              closeModal();
+              toast("密码修改成功，下次登录请使用新密码");
+            } catch (error) {
+              if (error.status === 401) {
+                closeModal();
+                await showLogin("登录状态已失效，请重新登录");
+                return;
+              }
+              toast(error.message, true);
+            }
+          });
+        } else if (action === "admin-log-filter") {
+          state.adminLogsFilters = {
+            project_id: value("admin-log-project"),
+            user_id: value("admin-log-user"),
+            action: value("admin-log-action"),
+            keyword: value("admin-log-keyword"),
+            start_date: value("admin-log-start"),
+            end_date: value("admin-log-end"),
+          };
+          await loadAdminLogs(1);
+        } else if (action === "admin-log-reset") {
+          state.adminLogsFilters = {
+            project_id: "",
+            user_id: "",
+            action: "",
+            keyword: "",
+            start_date: "",
+            end_date: "",
+          };
+          await loadAdminLogs(1);
+        } else if (action === "admin-log-page") {
+          await loadAdminLogs(Number(button.dataset.page));
+        } else if (action === "new-course") {
           openModal("新建课程", "创建课程框架后即可在课程下发布多个项目任务", formHtml(
             '<div class="field full"><label class="required" for="f-course-name">课程名称</label><input id="f-course-name" placeholder="例如：软件工程"></div>'
             + '<div class="field full"><label class="required" for="f-course-term">开课学期</label><input id="f-course-term" placeholder="例如：2026 秋"></div>',
@@ -749,6 +1021,59 @@ function bindActions() {
             if (payload.peer_weight + payload.process_weight + payload.final_weight !== 100) throw new Error("三项评分权重必须合计 100%");
             await api("/api/projects", { method: "POST", body: JSON.stringify(payload) });
             closeModal(); toast(payload.save_as_draft ? "项目草稿已保存" : "项目发布成功"); await load({ quiet: true });
+          });
+        } else if (action === "extend-iteration") {
+          const currentDeadline = button.dataset.deadline || "";
+          const defaultValue = String(currentDeadline).replace(" ", "T").slice(0, 16);
+          openModal(
+            "延长迭代截止时间 · " + button.dataset.name,
+            "延长后学生可在新截止时间前继续提交；延期操作会通知课程成员并写入审计日志",
+            formHtml(
+              '<div class="field full"><label>当前截止时间</label><input value="' + esc(fmt(currentDeadline)) + '" disabled></div>'
+              + '<div class="field full"><label class="required" for="f-new-deadline">新的截止时间</label><input id="f-new-deadline" type="datetime-local" value="' + esc(defaultValue) + '"><span class="field-error">请选择晚于当前截止的时间</span></div>'
+              + '<div class="field full"><label class="required" for="f-extend-reason">延期理由</label><textarea id="f-extend-reason" placeholder="例如：因实验设备故障，经课程组讨论延长一周"></textarea><span class="field-error">请填写延期理由</span></div>',
+              "确认延长"
+            )
+          );
+          bindModalSubmit(async () => {
+            const newDeadline = requiredValue("f-new-deadline", "请选择新的截止时间");
+            const reason = requiredValue("f-extend-reason", "请填写延期理由");
+            await api("/api/iterations/" + button.dataset.id + "/extend", {
+              method: "POST",
+              body: JSON.stringify({ new_deadline: newDeadline, reason }),
+            });
+            closeModal();
+            toast("迭代截止时间已延长");
+            await load({ quiet: true });
+          });
+        } else if (action === "edit-project-time") {
+          const targetProject = state.data.projects.find((item) => item.id === Number(button.dataset.id)) || p;
+          const toLocal = (value) => String(value || "").replace(" ", "T").slice(0, 16);
+          openModal(
+            "修改项目时间",
+            "组队截止必须早于项目总截止；互评截止不能晚于项目总截止",
+            formHtml(
+              '<div class="field"><label class="required" for="f-team-deadline">组队截止</label><input id="f-team-deadline" type="datetime-local" value="' + esc(toLocal(targetProject.team_deadline)) + '"></div>'
+              + '<div class="field"><label class="required" for="f-overall-deadline">项目总截止</label><input id="f-overall-deadline" type="datetime-local" value="' + esc(toLocal(targetProject.overall_deadline)) + '"></div>'
+              + '<div class="field"><label class="required" for="f-review-deadline">互评截止</label><input id="f-review-deadline" type="datetime-local" value="' + esc(toLocal(targetProject.review_deadline || targetProject.overall_deadline)) + '"></div>',
+              "保存时间"
+            )
+          );
+          bindModalSubmit(async () => {
+            const teamDeadline = requiredValue("f-team-deadline", "请选择组队截止时间");
+            const overallDeadline = requiredValue("f-overall-deadline", "请选择项目总截止时间");
+            const reviewDeadline = requiredValue("f-review-deadline", "请选择互评截止时间");
+            await api("/api/projects/" + button.dataset.id, {
+              method: "PATCH",
+              body: JSON.stringify({
+                team_deadline: teamDeadline,
+                overall_deadline: overallDeadline,
+                review_deadline: reviewDeadline,
+              }),
+            });
+            closeModal();
+            toast("项目时间已更新");
+            await load({ quiet: true });
           });
         } else if (action === "add-iteration") {
           openModal("新增迭代阶段", "每个迭代具有独立截止时间和提交要求", formHtml(
@@ -995,6 +1320,10 @@ function bindActions() {
           if (!window.confirm("确认立即创建数据库全量备份吗？")) return;
           const result = await api("/api/admin/backup", { method: "POST" });
           toast(result.message + " · " + result.file);
+          if (state.page === "logs" && state.data.current_user.role === "admin") {
+            state.adminLogs = null;
+            await loadAdminLogs(1);
+          }
         }
       } catch (error) {
         if (error.status === 401) await showLogin("登录状态已失效，请重新登录"); else toast(error.message, true);

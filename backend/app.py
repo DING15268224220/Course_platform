@@ -704,6 +704,16 @@ def init_db():
             event_key TEXT PRIMARY KEY,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS iteration_extensions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            iteration_id INTEGER NOT NULL REFERENCES iterations(id) ON DELETE CASCADE,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            old_deadline TEXT NOT NULL,
+            new_deadline TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            extended_by TEXT NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL
+        );
         """
     )
     ensure_column(db, "users", "password_hash", "TEXT")
@@ -751,6 +761,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_process_checks_project ON process_checks(project_id,iteration_id,team_id);
         CREATE INDEX IF NOT EXISTS idx_review_alerts_project ON review_alerts(project_id,status);
         CREATE INDEX IF NOT EXISTS idx_grade_appeals_project ON grade_appeals(project_id,status);
+        CREATE INDEX IF NOT EXISTS idx_iteration_extensions_iteration ON iteration_extensions(iteration_id);
         """
     )
     if not db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
@@ -1047,7 +1058,7 @@ def demo_users():
             "users": rows(
                 "SELECT id,name,role FROM users WHERE active=1 ORDER BY CASE role WHEN 'admin' THEN 1 WHEN 'teacher' THEN 2 WHEN 'assistant' THEN 3 ELSE 4 END,id"
             ),
-            "password_hint": "演示账号统一密码：123456" if DEMO_PASSWORD == "123456" else "请使用管理员配置的演示密码",
+            "password_hint": "初始演示密码：123456（如已修改请使用新密码）" if DEMO_PASSWORD == "123456" else "请使用管理员配置的演示密码",
         }
     )
 
@@ -1091,6 +1102,7 @@ def login():
             db.commit()
         raise APIError("账号或密码错误", 401)
     get_db().execute("UPDATE users SET failed_attempts=0,locked_until=NULL WHERE id=?", (user_id,))
+    audit(user["id"], "login", "user", user["id"], "登录成功")
     get_db().commit()
     session.clear()
     session["user_id"] = user["id"]
@@ -1110,6 +1122,35 @@ def logout():
     session.clear()
     return jsonify({"ok": True, "message": "已安全退出"})
 
+@app.post("/api/change-password")
+def change_password():
+    user = current_user()
+    data = request.get_json(silent=True) or {}
+    old_password = str(data.get("old_password", ""))
+    new_password = str(data.get("new_password", ""))
+    confirm_password = str(data.get("confirm_password", ""))
+
+    if not old_password or not new_password:
+        raise APIError("请填写原密码和新密码")
+    if len(new_password) < 6 or len(new_password) > 64:
+        raise APIError("新密码长度必须为 6—64 位")
+    if new_password != confirm_password:
+        raise APIError("两次输入的新密码不一致")
+    if new_password == old_password:
+        raise APIError("新密码不能与原密码相同")
+
+    record = row("SELECT password_hash FROM users WHERE id=?", (user["id"],))
+    if not record or not check_password_hash(record.get("password_hash") or "", old_password):
+        raise APIError("原密码不正确")
+
+    db = get_db()
+    db.execute(
+        "UPDATE users SET password_hash=?,failed_attempts=0,locked_until=NULL WHERE id=?",
+        (generate_password_hash(new_password), user["id"]),
+    )
+    audit(user["id"], "change_password", "user", user["id"], "修改登录密码")
+    db.commit()
+    return jsonify({"ok": True, "message": "密码修改成功"})
 
 @app.get("/api/bootstrap")
 def bootstrap():
@@ -1140,6 +1181,12 @@ def bootstrap():
     active = next((item for item in projects if item["id"] == requested_id), projects[0] if projects else None)
     for project in projects:
         project["iterations"] = rows("SELECT * FROM iterations WHERE project_id=? ORDER BY id", (project["id"],))
+        for iteration in project["iterations"]:
+            extension_count = row(
+                "SELECT COUNT(*) AS n FROM iteration_extensions WHERE iteration_id=?",
+                (iteration["id"],),
+            )
+            iteration["extension_count"] = int(extension_count["n"]) if extension_count else 0
         project["gradebook"] = []
     teams, submissions, my_team, review_targets, visible_logs = [], [], None, [], []
     if active:
@@ -1233,13 +1280,25 @@ def bootstrap():
                         "individual_score": own_grade["individual_score"],
                     }
                 ]
-        if user["role"] in ("teacher", "assistant", "admin"):
+        if user["role"] == "admin":
+            visible_logs = rows(
+                """SELECT l.*,u.name AS user_name,u.role AS user_role,p.title AS project_title
+                   FROM audit_logs l JOIN users u ON u.id=l.user_id
+                   LEFT JOIN projects p ON p.id=l.project_id
+                   ORDER BY l.id DESC LIMIT 100"""
+            )
+        elif user["role"] in ("teacher", "assistant"):
             visible_logs = rows(
                 """SELECT l.*,u.name AS user_name,u.role AS user_role FROM audit_logs l JOIN users u ON u.id=l.user_id
                    WHERE l.project_id=? OR (l.project_id IS NULL AND l.entity_id=?) ORDER BY l.id DESC LIMIT 100""",
                 (active_id, str(active_id)),
             )
         elif user["role"] == "student":
+            visible_logs = rows(
+                """SELECT l.*,u.name AS user_name,u.role AS user_role FROM audit_logs l JOIN users u ON u.id=l.user_id
+                   WHERE l.project_id=? AND l.user_id=? ORDER BY l.id DESC LIMIT 100""",
+                (active_id, user["id"]),
+            )
             visible_logs = rows(
                 """SELECT l.*,u.name AS user_name,u.role AS user_role FROM audit_logs l JOIN users u ON u.id=l.user_id
                    WHERE l.project_id=? AND l.user_id=? ORDER BY l.id DESC LIMIT 100""",
@@ -1410,7 +1469,7 @@ def publish_project(project_id: int):
 
 @app.patch("/api/projects/<int:project_id>")
 def update_project(project_id: int):
-    user, error = require_role("teacher")
+    user, error = require_role("teacher", "admin")
     if error:
         return error
     project = selected_project(project_id, user)
@@ -1443,6 +1502,8 @@ def update_project(project_id: int):
     try:
         if parse_deadline(merged["team_deadline"]) >= parse_deadline(merged["overall_deadline"]):
             return abort_json("组队截止时间必须早于项目总截止时间")
+        if parse_deadline(merged.get("review_deadline") or merged["overall_deadline"]) > parse_deadline(merged["overall_deadline"]):
+            return abort_json("互评截止时间不能晚于项目总截止时间")
     except ValueError:
         return abort_json("截止时间格式无效")
         
@@ -1477,6 +1538,75 @@ def add_iteration(project_id: int):
     db.commit()
     return jsonify({"ok": True, "message": "迭代已添加"})
 
+@app.post("/api/iterations/<int:iteration_id>/extend")
+def extend_iteration(iteration_id: int):
+    user, error = require_role("teacher", "admin")
+    if error:
+        return error
+
+    data = request.get_json(silent=True) or {}
+    new_deadline_raw = str(data.get("new_deadline", "")).strip()
+    reason = str(data.get("reason", "")).strip()
+    if not new_deadline_raw or not reason:
+        return abort_json("请填写新的截止时间和延期理由")
+
+    iteration = row("SELECT * FROM iterations WHERE id=?", (iteration_id,))
+    if not iteration:
+        return abort_json("迭代不存在", 404)
+
+    project = selected_project(iteration["project_id"], user)
+    if project["grades_published"]:
+        return abort_json("成绩已发布，项目已进入只读归档状态，不能延长迭代", 403)
+
+    try:
+        old_deadline = parse_deadline(iteration["deadline"])
+        new_deadline = parse_deadline(new_deadline_raw)
+        overall_deadline = parse_deadline(project["overall_deadline"])
+    except ValueError:
+        return abort_json("截止时间格式无效")
+
+    if new_deadline <= old_deadline:
+        return abort_json("新的截止时间必须晚于当前截止时间")
+    if new_deadline > overall_deadline:
+        return abort_json("新的迭代截止时间不能晚于项目总截止时间，请先调整项目总截止时间")
+
+    new_deadline_text = new_deadline.strftime("%Y-%m-%d %H:%M:%S")
+    db = get_db()
+    db.execute("UPDATE iterations SET deadline=? WHERE id=?", (new_deadline_text, iteration_id))
+    db.execute(
+        """INSERT INTO iteration_extensions(
+               iteration_id,project_id,old_deadline,new_deadline,reason,extended_by,created_at
+           ) VALUES(?,?,?,?,?,?,?)""",
+        (
+            iteration_id,
+            project["id"],
+            iteration["deadline"],
+            new_deadline_text,
+            reason,
+            user["id"],
+            now_iso(),
+        ),
+    )
+
+    for member in rows("SELECT user_id FROM course_members WHERE course_id=?", (project["course_id"],)):
+        notify(
+            member["user_id"],
+            "迭代截止时间已延长",
+            f"项目“{project['title']}”的“{iteration['name']}”截止时间延长至 {new_deadline_text}。理由：{reason}",
+            "project",
+            "projects",
+        )
+
+    audit(
+        user["id"],
+        "extend_iteration",
+        "iteration",
+        iteration_id,
+        f"迭代“{iteration['name']}”截止时间由 {iteration['deadline']} 延长至 {new_deadline_text}；理由：{reason}",
+        project["id"],
+    )
+    db.commit()
+    return jsonify({"ok": True, "message": "迭代截止时间已延长"})
 
 @app.post("/api/teams")
 def create_team():
@@ -2563,7 +2693,95 @@ def mark_notification_read(notification_id: int):
     return jsonify({"ok": True, "message": "通知已读"})
 
 
-@app.get("/api/audit/verify")
+@app.get("/api/admin/audit-logs")
+def admin_audit_logs():
+    user, error = require_role("admin")
+    if error:
+        return error
+
+    page = max(1, request.args.get("page", 1, type=int) or 1)
+    page_size = request.args.get("page_size", 50, type=int) or 50
+    page_size = max(1, min(100, page_size))
+
+    project_id = str(request.args.get("project_id", "")).strip()
+    user_id = str(request.args.get("user_id", "")).strip()
+    action = str(request.args.get("action", "")).strip()
+    entity = str(request.args.get("entity", "")).strip()
+    keyword = str(request.args.get("keyword", "")).strip()
+    start_date = str(request.args.get("start_date", "")).strip()
+    end_date = str(request.args.get("end_date", "")).strip()
+
+    conditions = []
+    params = []
+
+    if project_id == "none":
+        conditions.append("l.project_id IS NULL")
+    elif project_id:
+        try:
+            conditions.append("l.project_id = ?")
+            params.append(int(project_id))
+        except ValueError:
+            return abort_json("项目筛选参数无效")
+
+    if user_id:
+        conditions.append("l.user_id = ?")
+        params.append(user_id)
+
+    if action:
+        conditions.append("l.action = ?")
+        params.append(action)
+
+    if entity:
+        conditions.append("l.entity = ?")
+        params.append(entity)
+
+    if keyword:
+        conditions.append("(l.detail LIKE ? OR l.entity_id LIKE ? OR u.name LIKE ?)")
+        like = f"%{keyword}%"
+        params.extend([like, like, like])
+
+    if start_date:
+        conditions.append("l.created_at >= ?")
+        params.append(start_date + " 00:00:00")
+
+    if end_date:
+        conditions.append("l.created_at <= ?")
+        params.append(end_date + " 23:59:59")
+
+    where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+    base_sql = """FROM audit_logs l
+                  JOIN users u ON u.id=l.user_id
+                  LEFT JOIN projects p ON p.id=l.project_id"""
+
+    db = get_db()
+    total = db.execute(
+        f"SELECT COUNT(*) AS n {base_sql}{where_sql}",
+        params,
+    ).fetchone()["n"]
+
+    offset = (page - 1) * page_size
+    items = rows(
+        f"""SELECT l.*,u.name AS user_name,u.role AS user_role,p.title AS project_title
+            {base_sql}{where_sql}
+            ORDER BY l.id DESC LIMIT ? OFFSET ?""",
+        (*params, page_size, offset),
+    )
+
+    total_pages = max(1, (total + page_size - 1) // page_size)
+
+    return jsonify(
+        {
+            "ok": True,
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "users": rows("SELECT id,name,role FROM users ORDER BY id"),
+            "projects": rows("SELECT id,title FROM projects ORDER BY id"),
+            "actions": rows("SELECT DISTINCT action FROM audit_logs ORDER BY action"),
+        }
+    )
 def verify_audit_log():
     user, error = require_role("admin")
     if error:
