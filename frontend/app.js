@@ -24,6 +24,7 @@ const pages = {
   reviews: { label: "匿名互评", description: "管理匿名分配任务并跟踪互评进度", icon: "review" },
   grades: { label: "成绩管理", description: "录入过程分和终评分，核对并发布成绩", icon: "grade" },
   logs: { label: "操作记录", description: "追溯发布、提交、互评与评分等关键操作", icon: "log" },
+  cluster: { label: "分布式监控", description: "查看节点健康状态、请求分布和成绩通知队列", icon: "activity" },
 };
 
 const icons = {
@@ -144,6 +145,7 @@ function showApp() {
 }
 
 async function showLogin(message = "") {
+  stopMonitor();
   state.data = null;
   state.csrfToken = null;
   state.adminLogs = null;
@@ -210,8 +212,8 @@ async function load({ quiet = false } = {}) {
 function allowedPages(role) {
   if (role === "student") return ["overview", "projects", "teams", "submissions", "reviews", "grades", "logs"];
   if (role === "assistant") return ["overview", "projects", "teams", "submissions", "grades", "logs"];
-  if (role === "admin") return ["overview", "projects", "teams", "submissions", "grades", "logs"];
-  return Object.keys(pages);
+  if (role === "admin") return ["overview", "projects", "teams", "submissions", "grades", "logs", "cluster"];
+  return Object.keys(pages).filter(key => key !== "cluster");
 }
 
 function renderShell() {
@@ -270,6 +272,7 @@ function renderShell() {
 }
 
 function render() {
+  stopMonitor();
   const renderer = {
     overview: overviewDashboardPage,
     projects: projectsPage,
@@ -278,11 +281,13 @@ function render() {
     reviews: reviewsPage,
     grades: gradesPage,
     logs: logsPage,
+    cluster: () => '<div id="cluster-view">' + skeleton() + '</div>',
   }[state.page];
   const content = document.querySelector("#content");
   const current = pages[state.page];
   content.innerHTML = '<header class="content-heading"><div><h1>' + esc(current.label === "工作台概览" ? "课程项目工作台" : current.label) + '</h1><p>' + esc(current.description) + '</p></div><span class="content-date">当前学期 · 实时数据</span></header>' + renderer();
   bindActions();
+  if (state.page === "cluster") startMonitor(document.getElementById("cluster-view"));
   if (
     state.page === "logs"
     && state.data

@@ -1,0 +1,91 @@
+name: course-platform
+x-env: &env
+  PLATFORM_CLUSTER: "1"
+  PLATFORM_SECRET_KEY: ${PLATFORM_SECRET_KEY:?Run python tools/cluster_env.py first}
+  PLATFORM_DATA_DIR: /data
+  PGHOST: db
+  PGUSER: course
+  PGDATABASE: course
+  PGPASSWORD: ${DB_PASSWORD:?Missing DB_PASSWORD}
+  S3_SECRET: ${S3_SECRET:?Missing S3_SECRET}
+x-server: &server
+  image: course-platform-app:local
+  pull_policy: never
+  restart: unless-stopped
+  depends_on:
+    init: {condition: service_completed_successfully}
+  volumes: [shared:/data]
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health',timeout=2)"]
+    interval: 8s
+    timeout: 4s
+    retries: 3
+    start_period: 5s
+x-worker: &worker
+  image: course-platform-app:local
+  pull_policy: never
+  command: ["python", "worker.py"]
+  restart: unless-stopped
+  depends_on:
+    init: {condition: service_completed_successfully}
+
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: course
+      POSTGRES_DB: course
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes: [database:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U course"]
+      interval: 3s
+      retries: 20
+  cache:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+  storage:
+    image: rustfs/rustfs:1.0.0-alpha.85
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: courseapp
+      RUSTFS_SECRET_KEY: ${S3_SECRET}
+      RUSTFS_CONSOLE_ENABLE: "false"
+    volumes: [objects:/data]
+  init:
+    image: course-platform-app:local
+    build: .
+    command: ["python", "-c", "import app"]
+    environment: {<<: *env, PLATFORM_INIT: "1"}
+    volumes: [shared:/data]
+    depends_on:
+      db: {condition: service_healthy}
+      storage: {condition: service_started}
+      cache: {condition: service_started}
+  web1:
+    <<: *server
+    environment: {<<: *env, NODE_NAME: web1}
+  web2:
+    <<: *server
+    environment: {<<: *env, NODE_NAME: web2}
+  worker1:
+    <<: *worker
+    environment: {<<: *env, NODE_NAME: worker1}
+  worker2:
+    <<: *worker
+    environment: {<<: *env, NODE_NAME: worker2}
+  gateway:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:${COURSE_PORT:-8080}:80"]
+    volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
+    depends_on:
+      web1: {condition: service_healthy}
+      web2: {condition: service_healthy}
+
+volumes:
+  database:
+  objects:
+  shared:

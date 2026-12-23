@@ -1,0 +1,38 @@
+#cluster-view { font-variant-numeric: tabular-nums; font-size: 14px; }
+.mon-stats, .mon-grid, .mon-counts { display:grid; gap:16px; grid-template-columns: repeat(4,minmax(0,1fr)); }
+.mon-grid { margin-top:16px; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr); }
+.mon-row { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+.mon-time { margin-bottom:14px; color:var(--muted); font-size:13px; }
+.mon-time b { color:var(--teal); }
+.mon-time .warn { color:var(--red); }
+.mon-time b:before, .mon-flag:before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:currentColor; margin-right:7px; vertical-align:2px; }
+.mon-flag { display:inline-flex; align-items:center; padding:4px 9px; font-size:12px; font-weight:600; border-radius:12px; }
+.mon-flag.up { color:var(--teal); background:var(--teal-soft); }
+.mon-flag.down { color:var(--red); background:var(--red-soft); }
+.mon-bar { margin-top:20px; }
+.mon-bar .mon-flag { margin-left:6px; }
+.mon-bar strong { font-weight:600; }
+.mon-track { width:100%; height:9px; display:block; border:0; appearance:none; --fill:var(--primary); background:var(--canvas); border-radius:6px; margin:9px 0; overflow:hidden; }
+.mon-bar + .mon-bar .mon-track { --fill:var(--teal); }
+.mon-track::-webkit-progress-bar { background:var(--canvas); }
+.mon-track::-webkit-progress-value { background:var(--fill); border-radius:6px; }
+.mon-track::-moz-progress-bar { background:var(--fill); border-radius:6px; }
+.mon-service { padding:14px 0; border-top:1px solid var(--line); }
+.mon-service b { min-width:92px; }
+.mon-service .subtle { flex:1; }
+.mon-counts { background:var(--paper-soft); padding:18px 12px; margin-top:22px; border-radius:10px; text-align:center; }
+.mon-counts strong { display:block; margin-top:8px; font-size:23px; }
+.mon-counts > div + div { border-left:1px solid var(--line); }
+#cluster-view .subtle { font-size:12px; color:#65748b; }
+@media(max-width:1180px) { .mon-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } .mon-grid { grid-template-columns:1fr; } }
+@media(max-width:540px) { .mon-grid,.mon-stats,.mon-counts { gap:8px; } #cluster-view .stat-card { padding:12px; } #cluster-view .stat-foot { white-space:normal; } .mon-service b { min-width:78px; } }
+@media(max-width:650px) {
+  .app-shell .sidebar { min-height:0; height:66px; padding:7px 4px; }
+  .app-shell .sidebar nav { margin:0; gap:2px; }
+  .app-shell .nav-item { flex:1; min-width:36px; padding:0; gap:0; justify-content:center; }
+  .app-shell .content { padding:16px 12px 90px; }
+  .app-shell .top-actions { gap:4px; }
+  .app-shell #change-password-btn { white-space:nowrap; }
+  .mon-time { font-size:11px; }
+  .mon-time b:before { vertical-align:1px; }
+}

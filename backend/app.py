@@ -45,6 +45,10 @@ ALLOWED_MIME_TYPES = {
 }
 DEMO_PASSWORD = os.environ.get("PLATFORM_DEMO_PASSWORD", "123456")
 PLATFORM_VERSION = "4.0.0"
+CLUSTER = os.getenv("PLATFORM_CLUSTER") == "1"
+if CLUSTER:
+    import cluster
+    from cluster_db import Postgres, init_cluster
 
 
 def load_secret_key() -> str:
@@ -75,11 +79,17 @@ app.config.update(
     DEMO_MODE=os.environ.get("PLATFORM_DEMO_MODE", "1") == "1",
 )
 
+if CLUSTER and os.environ.get("PLATFORM_INIT") != "1":
+    cluster.instrument(app)
+
 
 def get_db() -> sqlite3.Connection:
     if "db" not in g:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        if CLUSTER:
+            g.db = Postgres()
+            return g.db
         g.db = sqlite3.connect(DB_PATH)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
@@ -151,6 +161,8 @@ def require_role(*roles):
 
 def selected_project(project_id: int, user=None):
     user = user or current_user()
+    if CLUSTER and request.method == "POST":
+        get_db().lock(1, int(project_id))
     project = row(
         """SELECT p.*,c.name AS course_name,c.term,c.teacher_id
            FROM projects p JOIN courses c ON c.id=p.course_id WHERE p.id=?""",
@@ -208,6 +220,8 @@ def protect_api():
 def audit(user_id: str, action: str, entity: str, entity_id: str, detail: str, project_id=None):
     db = get_db()
     created_at = now_iso()
+    if CLUSTER:
+        db.lock(2, 0)  # serialize chain tails across the two servers
     previous = db.execute("SELECT entry_hash FROM audit_logs WHERE entry_hash IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
     previous_hash = previous[0] if previous else "GENESIS"
     payload = "|".join(str(item) for item in (previous_hash, user_id, action, entity, entity_id, detail, created_at, project_id or ""))
@@ -267,6 +281,9 @@ def file_matches_extension(path: Path, extension: str) -> bool:
 
 
 def ensure_column(db: sqlite3.Connection, table: str, name: str, definition: str):
+    if CLUSTER:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {definition}")
+        return
     if name not in {item[1] for item in db.execute(f"PRAGMA table_info({table})").fetchall()}:
         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
@@ -764,7 +781,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_iteration_extensions_iteration ON iteration_extensions(iteration_id);
         """
     )
-    if not db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+    if app.config["DEMO_MODE"] and not db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
         seed_demo_data(db)
     demo_hash = generate_password_hash(DEMO_PASSWORD)
     db.execute("UPDATE users SET password_hash=? WHERE password_hash IS NULL OR password_hash=''", (demo_hash,))
@@ -777,7 +794,7 @@ def init_db():
         """INSERT OR IGNORE INTO review_assignments(project_id,reviewer_id,target_team_id,status,created_at,completed_at)
            SELECT project_id,reviewer_id,target_team_id,'completed',created_at,created_at FROM peer_reviews"""
     )
-    if app.config.get("DEMO_MODE"):
+    if not CLUSTER and app.config.get("DEMO_MODE"):
         normalize_demo_teams(db)
     db.commit()
 
@@ -808,6 +825,9 @@ def normalize_demo_teams(db: sqlite3.Connection):
 
 
 def seed_demo_data(db: sqlite3.Connection):
+    def demo_date(days):
+        return (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d 23:59:00")
+
     demo_users = [
         ("a1", "教务管理员", "admin"),
         ("t1", "张老师", "teacher"),
@@ -843,8 +863,8 @@ def seed_demo_data(db: sqlite3.Connection):
             course_id,
             "高校课程项目协作与评审平台",
             "完成需求分析、迭代成果提交、同伴互评与综合评分闭环。",
-            "2026-11-05 23:59:00",
-            "2026-12-20 23:59:00",
+            demo_date(7),
+            demo_date(52),
             0.25,
             0.25,
             0.50,
@@ -858,8 +878,8 @@ def seed_demo_data(db: sqlite3.Connection):
     db.executemany(
         "INSERT INTO iterations(project_id,name,deadline,requirements) VALUES(?,?,?,?)",
         [
-            (project_id, "迭代 1：需求分析", "2026-11-15 23:59:00", "提交需求规格说明书与模型附件"),
-            (project_id, "迭代 2：设计与实现", "2026-12-10 23:59:00", "提交设计文档、代码包与演示视频"),
+            (project_id, "迭代 1：需求分析", demo_date(17), "提交需求规格说明书与模型附件"),
+            (project_id, "迭代 2：设计与实现", demo_date(42), "提交设计文档、代码包与演示视频"),
         ],
     )
     iteration_id = db.execute("SELECT id FROM iterations WHERE project_id=? ORDER BY id LIMIT 1", (project_id,)).fetchone()[0]
@@ -1023,6 +1043,12 @@ def gradebook(project_id: int):
     publication = active_publication(project_id)
     if not publication:
         return live_gradebook(project_id)
+    if CLUSTER:
+        return cluster.snapshot(publication["id"], lambda: read_snapshot(publication))
+    return read_snapshot(publication)
+
+
+def read_snapshot(publication):
     teams = rows(
         """SELECT team_id,team_name,peer_score,peer_count,process_score,final_score,total
            FROM team_grade_snapshots WHERE publication_id=? ORDER BY team_id""",
@@ -1046,6 +1072,17 @@ def index():
 @app.get("/api/health")
 def health():
     return jsonify({"ok": True, "service": "course-project-platform", "version": PLATFORM_VERSION, "time": now_iso()})
+
+
+@app.get("/api/admin/cluster")
+def cluster_status():
+    _, error = require_role("admin")
+    if error:
+        return error
+    data = cluster.monitor(get_db()) if CLUSTER else {"ok": True, "mode": "local"}
+    response = jsonify(data)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.get("/api/demo-users")
@@ -1307,9 +1344,8 @@ def bootstrap():
     visible_users = [{key: user[key] for key in ("id", "name", "role")}]
     if active and user["role"] in ("teacher", "admin"):
         visible_users = rows(
-            """SELECT DISTINCT u.id,u.name,u.role FROM users u
-               LEFT JOIN course_members cm ON cm.user_id=u.id
-               WHERE cm.course_id=? OR u.id=(SELECT teacher_id FROM courses WHERE id=?) OR u.role='admin'
+            """SELECT u.id,u.name,u.role FROM users u
+               WHERE EXISTS(SELECT 1 FROM course_members cm WHERE cm.user_id=u.id AND cm.course_id=?) OR u.id=(SELECT teacher_id FROM courses WHERE id=?) OR u.role='admin'
                ORDER BY CASE u.role WHEN 'admin' THEN 1 WHEN 'teacher' THEN 2 WHEN 'assistant' THEN 3 ELSE 4 END,u.id""",
             (active["course_id"], active["course_id"]),
         )
@@ -1690,6 +1726,11 @@ def decide_join_request(request_id: int):
     decision = str(data.get("decision", "")).strip()
     if decision not in ("approved", "rejected"):
         return abort_json("审核结果必须为同意或拒绝")
+    if CLUSTER:
+        scope = row("""SELECT t.project_id FROM team_join_requests r
+                       JOIN teams t ON t.id=r.team_id WHERE r.id=?""", (request_id,))
+        if scope:
+            get_db().lock(1, scope["project_id"])
     join_request = row(
         """SELECT r.*,t.project_id,t.name AS team_name,p.team_deadline FROM team_join_requests r
            JOIN teams t ON t.id=r.team_id JOIN projects p ON p.id=t.project_id WHERE r.id=?""",
@@ -1872,6 +1913,8 @@ def upload_submission(iteration_id: int):
     if not iteration:
         return abort_json("迭代不存在", 404)
         
+    if CLUSTER:
+        get_db().lock(1, iteration["project_id"])
     project_check = row("SELECT grades_published,review_open FROM projects WHERE id=?", (iteration["project_id"],))
     if project_check and project_check["grades_published"]:
         return abort_json("成绩已发布，不能上传或修改成果", 403)
@@ -1922,24 +1965,26 @@ def upload_submission(iteration_id: int):
         if expected_lock is not None and expected_lock != int(existing.get("lock_version") or 1):
             target.unlink(missing_ok=True)
             return abort_json("数据已被其他成员修改，请刷新后重新提交", 409)
+    file_path = cluster.upload(target) if CLUSTER else str(target)
+    if existing:
         db.execute(
             """UPDATE submissions SET file_name=?,file_path=?,submitted_at=?,status='submitted',
                version=version+1,lock_version=lock_version+1,returned_reason=NULL WHERE id=?""",
-            (uploaded.filename, str(target), now_iso(), existing["id"]),
+            (uploaded.filename, file_path, now_iso(), existing["id"]),
         )
         submission_id = existing["id"]
         new_version = existing["version"] + 1
     else:
         db.execute(
             "INSERT INTO submissions(team_id,iteration_id,file_name,file_path,submitted_at,status,version) VALUES(?,?,?,?,?,'submitted',1)",
-            (membership["team_id"], iteration_id, uploaded.filename, str(target), now_iso()),
+            (membership["team_id"], iteration_id, uploaded.filename, file_path, now_iso()),
         )
         submission_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
         new_version = 1
     db.execute(
         """INSERT INTO submission_versions(submission_id,version,file_name,file_path,submitted_at)
            VALUES(?,?,?,?,?)""",
-        (submission_id, new_version, uploaded.filename, str(target), now_iso()),
+        (submission_id, new_version, uploaded.filename, file_path, now_iso()),
     )
     db.execute("UPDATE teams SET status='active' WHERE id=?", (membership["team_id"],))
     audit(user["id"], "submit", "submission", submission_id, f"上传成果 v{new_version}：{uploaded.filename}", iteration["project_id"])
@@ -1961,6 +2006,8 @@ def withdraw_submission(submission_id: int):
         return abort_json("只有团队负责人可以撤回", 403)
         
     team_proj = row("SELECT project_id FROM teams WHERE id=?", (submission["team_id"],))
+    if CLUSTER:
+        get_db().lock(1, team_proj["project_id"])
     project_check = row("SELECT grades_published,review_open FROM projects WHERE id=?", (team_proj["project_id"],))
     if project_check and project_check["grades_published"]:
         return abort_json("成绩已发布，不能撤回提交", 403)
@@ -1984,7 +2031,7 @@ def download_submission(submission_id: int):
         """SELECT s.*,t.project_id FROM submissions s JOIN teams t ON t.id=s.team_id WHERE s.id=?""",
         (submission_id,),
     )
-    if not submission or not submission["file_path"] or not Path(submission["file_path"]).exists():
+    if not submission or not submission["file_path"] or (not CLUSTER and not Path(submission["file_path"]).exists()):
         return abort_json("演示数据没有实体文件，请上传新文件后再下载", 404)
     selected_project(submission["project_id"], user)
     allowed = user["role"] in ("teacher", "assistant")
@@ -1992,6 +2039,8 @@ def download_submission(submission_id: int):
         allowed = bool(row("SELECT 1 FROM team_members WHERE team_id=? AND user_id=?", (submission["team_id"], user["id"])))
     if not allowed:
         return abort_json("请通过匿名互评任务下载被分配成果", 403)
+    if CLUSTER:
+        return cluster.download(submission["file_path"], submission["file_name"])
     return send_file(submission["file_path"], as_attachment=True, download_name=submission["file_name"])
 
 
@@ -2017,10 +2066,12 @@ def download_assigned_submission(assignment_key: str):
            ORDER BY s.submitted_at DESC,s.id DESC LIMIT 1""",
         (assignment["target_team_id"], assignment["project_id"]),
     )
-    if not submission or not submission["file_path"] or not Path(submission["file_path"]).exists():
+    if not submission or not submission["file_path"] or (not CLUSTER and not Path(submission["file_path"]).exists()):
         return abort_json("该匿名成果暂无可下载文件", 404)
     extension = Path(submission["file_name"]).suffix.lower()
     anonymous_name = f"anonymous-submission{extension}" if extension else "anonymous-submission"
+    if CLUSTER:
+        return cluster.download(submission["file_path"], anonymous_name)
     return send_file(submission["file_path"], as_attachment=True, download_name=anonymous_name)
 
 
@@ -2445,9 +2496,14 @@ def publish_grades(project_id: int):
            (SELECT id FROM teams WHERE project_id=?) AND status<>'withdrawn'""",
         (project_id,),
     )
-    for team in rows("SELECT id FROM teams WHERE project_id=?", (project_id,)):
-        for member in rows("SELECT user_id FROM team_members WHERE team_id=?", (team["id"],)):
-            notify(member["user_id"], "成绩已发布", "项目综合成绩已发布，请进入成绩页面查看。", "grade", "grades")
+    if CLUSTER:
+        db.execute("""INSERT INTO delivery_jobs(publication_id,user_id)
+            SELECT publication_id,user_id FROM individual_grade_snapshots WHERE publication_id=?
+            ON CONFLICT DO NOTHING""", (publication_id,))
+    else:
+        for team in rows("SELECT id FROM teams WHERE project_id=?", (project_id,)):
+            for member in rows("SELECT user_id FROM team_members WHERE team_id=?", (team["id"],)):
+                notify(member["user_id"], "成绩已发布", "项目综合成绩已发布，请进入成绩页面查看。", "grade", "grades")
     audit(user["id"], "publish", "grades", project_id, f"发布项目成绩 v{version} 并生成不可变快照", project_id)
     db.commit()
     return jsonify({"ok": True, "message": "成绩已发布", "version": version})
@@ -2782,6 +2838,9 @@ def admin_audit_logs():
             "actions": rows("SELECT DISTINCT action FROM audit_logs ORDER BY action"),
         }
     )
+
+
+@app.get("/api/audit/verify")
 def verify_audit_log():
     user, error = require_role("admin")
     if error:
@@ -2798,13 +2857,17 @@ def create_database_backup():
     backup_dir = DATA_DIR / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"platform-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
+    if CLUSTER:
+        backup_path = backup_dir / f"platform-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.dump"
+        cluster.backup(backup_path)
     audit(user["id"], "backup", "database", backup_path.name, "创建数据库全量备份")
     get_db().commit()
-    target = sqlite3.connect(backup_path)
-    try:
-        get_db().backup(target)
-    finally:
-        target.close()
+    if not CLUSTER:
+        target = sqlite3.connect(backup_path)
+        try:
+            get_db().backup(target)
+        finally:
+            target.close()
     return jsonify({"ok": True, "message": "数据库备份已完成", "file": str(backup_path), "size": backup_path.stat().st_size})
 
 
@@ -2843,8 +2906,12 @@ def unexpected_error(error):
     return "Internal Server Error", 500
 
 
-with app.app_context():
-    init_db()
+if not CLUSTER or os.getenv("PLATFORM_INIT") == "1":
+    with app.app_context():
+        init_db()
+        if CLUSTER:
+            init_cluster(get_db())
+            cluster.init_storage()
 
 
 if __name__ == "__main__":
