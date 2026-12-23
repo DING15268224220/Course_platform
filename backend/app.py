@@ -14,7 +14,7 @@ PROJECT_ROOT = BASE_DIR.parent                       # 项目根目录
 if not __package__:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend import audit, auth, grades, projects, reviews, submissions, teams
+from backend import assistant, audit, auth, grades, projects, reviews, submissions, teams
 from backend.core.access import APIError, abort_json, current_user, require_role
 from backend.core.common import now_iso
 from backend.core.db import close_db, get_db, row, rows
@@ -65,6 +65,7 @@ app.config.update(
     DB_PATH=DB_PATH,
     DEMO_PASSWORD=DEMO_PASSWORD,
     CLUSTER=CLUSTER,
+    ASSISTANT_URL=os.environ.get("ASSISTANT_URL", ""),
     MAX_CONTENT_LENGTH=200 * 1024 * 1024,
     JSON_AS_ASCII=False,
     SECRET_KEY=load_secret_key(),
@@ -83,7 +84,7 @@ if CLUSTER:
         cluster.instrument(app)
 
 app.teardown_appcontext(close_db)
-for module in (auth, projects, teams, submissions, reviews, grades, audit):
+for module in (auth, projects, teams, submissions, reviews, grades, audit, assistant):
     app.register_blueprint(module.bp)
 
 

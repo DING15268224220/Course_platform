@@ -17,6 +17,7 @@ const state = {
 };
 
 const pages = {
+  assistant: { label: "AI 助手", description: "根据当前项目和你的访问权限回答问题", icon: "assistant" },
   overview: { label: "工作台概览", description: "集中查看课程项目进度、团队协作状态、评审任务与成绩发布情况", icon: "dashboard" },
   projects: { label: "项目管理", description: "管理项目要求、阶段里程碑、截止时间与评分权重", icon: "project" },
   teams: { label: "团队与成员", description: "查看团队构成、负责人和成员协作状态", icon: "team" },
@@ -28,6 +29,7 @@ const pages = {
 };
 
 const icons = {
+  assistant: '<svg viewBox="0 0 24 24"><path d="M10 3c0 5-3 8-8 8 5 0 8 3 8 9 0-6 3-9 8-9-5 0-8-3-8-8ZM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5"/></svg>',
   dashboard: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>',
   project: '<svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 3v4M16 3v4M8 11h8M8 15h5"/></svg>',
   team: '<svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
@@ -145,6 +147,7 @@ function showApp() {
 }
 
 async function showLogin(message = "") {
+  courseAssistant.reset();
   stopMonitor();
   state.data = null;
   state.csrfToken = null;
@@ -210,10 +213,14 @@ async function load({ quiet = false } = {}) {
 }
 
 function allowedPages(role) {
+  return [...businessPages(role), "assistant"];
+}
+
+function businessPages(role) {
   if (role === "student") return ["overview", "projects", "teams", "submissions", "reviews", "grades", "logs"];
   if (role === "assistant") return ["overview", "projects", "teams", "submissions", "grades", "logs"];
   if (role === "admin") return ["overview", "projects", "teams", "submissions", "grades", "logs", "cluster"];
-  return Object.keys(pages).filter(key => key !== "cluster");
+  return Object.keys(pages).filter(key => key !== "cluster" && key !== "assistant");
 }
 
 function renderShell() {
@@ -273,6 +280,7 @@ function renderShell() {
 
 function render() {
   stopMonitor();
+  courseAssistant.leave();
   const renderer = {
     overview: overviewDashboardPage,
     projects: projectsPage,
@@ -282,12 +290,14 @@ function render() {
     grades: gradesPage,
     logs: logsPage,
     cluster: () => '<div id="cluster-view">' + skeleton() + '</div>',
+    assistant: () => '<div id="assistant-view"></div>',
   }[state.page];
   const content = document.querySelector("#content");
   const current = pages[state.page];
   content.innerHTML = '<header class="content-heading"><div><h1>' + esc(current.label === "工作台概览" ? "课程项目工作台" : current.label) + '</h1><p>' + esc(current.description) + '</p></div><span class="content-date">当前学期 · 实时数据</span></header>' + renderer();
   bindActions();
   if (state.page === "cluster") startMonitor(document.getElementById("cluster-view"));
+  if (state.page === "assistant") courseAssistant.open(document.getElementById("assistant-view"));
   if (
     state.page === "logs"
     && state.data

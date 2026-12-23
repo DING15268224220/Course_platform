@@ -10,6 +10,7 @@ from app import app
 def test_blueprint_routes():
     examples = {
         "auth": "/api/login",
+        "assistant": "/api/assistant/ask",
         "projects": "/api/projects",
         "teams": "/api/teams",
         "submissions": "/api/submissions/1",

@@ -1,4 +1,7 @@
 # Python
+models/
+*.gguf
+*.gguf.part
 __pycache__/
 *.pyc
 .pytest_cache/

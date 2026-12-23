@@ -14,9 +14,9 @@ from backend.core.db import get_db, row, rows
 bp = Blueprint("projects", __name__)
 
 
-def selected_project(project_id: int, user=None):
+def selected_project(project_id: int, user=None, *, read_only=False):
     user = user or current_user()
-    if current_app.config["CLUSTER"] and request.method == "POST":
+    if not read_only and current_app.config["CLUSTER"] and request.method == "POST":
         get_db().lock(1, int(project_id))
     project = row(
         """SELECT p.*,c.name AS course_name,c.term,c.teacher_id

@@ -63,6 +63,15 @@ def refresh_process_score(project_id: int, team_id: int, assistant_id: str):
     )
 
 
+def upload_freeze_reason(project):
+    """Keep the assistant's read-only explanation in sync with the upload gate."""
+    if project and project["grades_published"]:
+        return "成绩已发布，不能上传或修改成果"
+    if project and project["review_open"]:
+        return "互评已经开启，成果已冻结，不能继续修改"
+    return None
+
+
 @bp.post("/api/submissions/<int:iteration_id>")
 def upload_submission(iteration_id: int):
     user, error = require_role("student")
@@ -75,10 +84,9 @@ def upload_submission(iteration_id: int):
     if current_app.config["CLUSTER"]:
         get_db().lock(1, iteration["project_id"])
     project_check = row("SELECT grades_published,review_open FROM projects WHERE id=?", (iteration["project_id"],))
-    if project_check and project_check["grades_published"]:
-        return abort_json("成绩已发布，不能上传或修改成果", 403)
-    if project_check and project_check["review_open"]:
-        return abort_json("互评已经开启，成果已冻结，不能继续修改", 403)
+    frozen = upload_freeze_reason(project_check)
+    if frozen:
+        return abort_json(frozen, 403)
 
     membership = row(
         """SELECT t.id AS team_id, tm.is_leader FROM teams t JOIN team_members tm ON tm.team_id=t.id
