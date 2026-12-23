@@ -49,6 +49,8 @@ def main():
         "--noconfirm",
         "--clean",
         "--onefile",
+        "--paths",
+        str(ROOT),
         "--name",
         "course-platform-backend",
         "--distpath",

@@ -5,6 +5,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
 COPY backend/requirements*.txt ./
 RUN pip install --no-cache-dir -r requirements-cluster.txt
 COPY backend/*.py ./
+COPY backend/core/*.py ./core/
 COPY frontend /app/frontend
 RUN mkdir /data && chown 10001:10001 /data
 USER 10001:10001

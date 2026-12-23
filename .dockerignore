@@ -2,6 +2,9 @@
 !backend/
 backend/*
 !backend/*.py
+!backend/core/
+backend/core/*
+!backend/core/*.py
 !backend/requirements*.txt
 !frontend/
 !frontend/**

@@ -1,4 +1,4 @@
-name: course-platform
+name: course-platform-modular
 x-env: &env
   PLATFORM_CLUSTER: "1"
   PLATFORM_SECRET_KEY: ${PLATFORM_SECRET_KEY:?Run python tools/cluster_env.py first}
@@ -9,7 +9,7 @@ x-env: &env
   PGPASSWORD: ${DB_PASSWORD:?Missing DB_PASSWORD}
   S3_SECRET: ${S3_SECRET:?Missing S3_SECRET}
 x-server: &server
-  image: course-platform-app:local
+  image: course-platform-modular-app:local
   pull_policy: never
   restart: unless-stopped
   depends_on:
@@ -22,7 +22,7 @@ x-server: &server
     retries: 3
     start_period: 5s
 x-worker: &worker
-  image: course-platform-app:local
+  image: course-platform-modular-app:local
   pull_policy: never
   command: ["python", "worker.py"]
   restart: unless-stopped
@@ -55,7 +55,7 @@ services:
       RUSTFS_CONSOLE_ENABLE: "false"
     volumes: [objects:/data]
   init:
-    image: course-platform-app:local
+    image: course-platform-modular-app:local
     build: .
     command: ["python", "-c", "import app"]
     environment: {<<: *env, PLATFORM_INIT: "1"}
