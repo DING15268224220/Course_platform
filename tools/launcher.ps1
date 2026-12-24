@@ -8,7 +8,9 @@ $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $BackendDir = Join-Path $ProjectRoot "backend"
 $DesktopDir = Join-Path $ProjectRoot "desktop"
 $FrontendDir = Join-Path $ProjectRoot "frontend"
-$WebPort = 5080
+$AuditPort = 5001
+$CorePort = 5000
+$GatewayPort = 8000
 
 function Find-Python {
     if ($env:PLATFORM_PYTHON -and (Test-Path -LiteralPath $env:PLATFORM_PYTHON)) {
@@ -41,7 +43,7 @@ function Assert-Python {
 
 function Install-PythonRuntime {
     $python = Assert-Python
-    & $python -c "import flask, waitress, openpyxl" 2>$null
+    & $python -c "import flask, waitress, openpyxl, requests" 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-Host "正在安装 Python 运行依赖..." -ForegroundColor Cyan
         & $python -m pip install -r (Join-Path $BackendDir "requirements.txt")
@@ -51,9 +53,6 @@ function Install-PythonRuntime {
 }
 
 function Assert-Npm {
-    # On Windows, call the cmd shim explicitly.  Resolving the generic `npm`
-    # name can select npm.ps1 (or a user-defined wrapper), which may forward an
-    # extra `npm` argument and make the CLI report `Unknown command: "npm"`.
     $npmCommand = if ($env:OS -eq "Windows_NT") { "npm.cmd" } else { "npm" }
     $npm = Get-Command $npmCommand -CommandType Application -ErrorAction SilentlyContinue
     if (-not $npm) {
@@ -62,18 +61,92 @@ function Assert-Npm {
     return $npm.Path
 }
 
+function Wait-ServiceReady {
+    param(
+        [string]$Url,
+        [int]$TimeoutSeconds = 15,
+        [System.Diagnostics.Process]$Process = $null
+    )
+    $attempts = [Math]::Max(1, $TimeoutSeconds * 2)
+    for ($i = 0; $i -lt $attempts; $i++) {
+        if ($Process -and $Process.HasExited) { return $false }
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $Url -TimeoutSec 1 | Out-Null
+            return $true
+        }
+        catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    return $false
+}
+
+function Stop-ProcessSafe {
+    param([System.Diagnostics.Process]$Process)
+    if ($Process -and -not $Process.HasExited) {
+        try {
+            Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+        }
+        catch {
+        }
+    }
+}
+
+function Assert-PortsFree {
+    param([int[]]$Ports)
+    if (-not (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)) {
+        return
+    }
+    foreach ($port in $Ports) {
+        $listener = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+        if ($listener) {
+            throw "端口 $port 已被占用，请先关闭之前启动的服务窗口后再试。"
+        }
+    }
+}
+
 function Start-Web {
     $python = Install-PythonRuntime
-    $env:PORT = [string]$WebPort
-    $url = "http://127.0.0.1:$WebPort/?version=4.0.0"
-    Write-Host "正在启动网页版：$url" -ForegroundColor Green
-    Write-Host "运行期间请保持此窗口开启；按 Ctrl+C 可停止服务。" -ForegroundColor DarkGray
+    Assert-PortsFree @($AuditPort, $CorePort, $GatewayPort)
 
-    $currentPowerShell = (Get-Process -Id $PID).Path
-    $waitCommand = "for (`$i=0; `$i -lt 30; `$i++) { try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:$WebPort/api/session' -TimeoutSec 1 | Out-Null; Start-Process '$url'; break } catch { Start-Sleep -Milliseconds 500 } }"
-    Start-Process -FilePath $currentPowerShell -WindowStyle Hidden -ArgumentList @("-NoLogo", "-NoProfile", "-Command", $waitCommand) | Out-Null
-    & $python (Join-Path $BackendDir "app.py")
-    if ($LASTEXITCODE -ne 0) { throw "网页版启动失败。" }
+    $env:PLATFORM_DESKTOP = "0"
+    $env:AUDIT_PORT = [string]$AuditPort
+    $env:PORT = [string]$CorePort
+    $env:GATEWAY_PORT = [string]$GatewayPort
+    $env:CORE_SERVICE_URL = "http://127.0.0.1:$CorePort"
+    $env:AUDIT_SERVICE_URL = "http://127.0.0.1:$AuditPort"
+
+    $auditProc = $null
+    $coreProc = $null
+
+    try {
+        Write-Host "正在启动审计通知服务（端口 $AuditPort）..." -ForegroundColor Cyan
+        $auditProc = Start-Process -FilePath $python -ArgumentList @("audit_service.py") -WorkingDirectory $BackendDir -PassThru -WindowStyle Minimized
+        if (-not (Wait-ServiceReady -Url "http://127.0.0.1:$AuditPort/health" -TimeoutSeconds 10 -Process $auditProc)) {
+            throw "审计通知服务启动失败或超时（端口 $AuditPort）。"
+        }
+
+        Write-Host "正在启动核心业务服务（端口 $CorePort）..." -ForegroundColor Cyan
+        $coreProc = Start-Process -FilePath $python -ArgumentList @("app.py") -WorkingDirectory $BackendDir -PassThru -WindowStyle Minimized
+        if (-not (Wait-ServiceReady -Url "http://127.0.0.1:$CorePort/api/health" -TimeoutSeconds 15 -Process $coreProc)) {
+            throw "核心业务服务启动失败或超时（端口 $CorePort）。"
+        }
+
+        $url = "http://127.0.0.1:$GatewayPort/?version=4.0.0"
+        Write-Host "正在启动网关与前端页面：$url" -ForegroundColor Green
+        Write-Host "运行期间请保持此窗口开启；按 Ctrl+C 可停止全部服务。" -ForegroundColor DarkGray
+
+        $currentPowerShell = (Get-Process -Id $PID).Path
+        $waitCommand = "for (`$i=0; `$i -lt 40; `$i++) { try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:$GatewayPort/api/health' -TimeoutSec 1 | Out-Null; Start-Process '$url'; break } catch { Start-Sleep -Milliseconds 500 } }"
+        Start-Process -FilePath $currentPowerShell -WindowStyle Hidden -ArgumentList @("-NoLogo", "-NoProfile", "-Command", $waitCommand) | Out-Null
+
+        & $python (Join-Path $BackendDir "gateway.py")
+        if ($LASTEXITCODE -ne 0) { throw "网关服务启动失败。" }
+    }
+    finally {
+        Stop-ProcessSafe $coreProc
+        Stop-ProcessSafe $auditProc
+    }
 }
 
 function Start-Desktop {
@@ -142,7 +215,9 @@ function Check-Environment {
     Write-Host ""
     Write-Host "[项目文件]" -ForegroundColor Cyan
     $checks = @(
-        @{ Name = "后端"; Path = (Join-Path $BackendDir "app.py") },
+        @{ Name = "核心业务服务"; Path = (Join-Path $BackendDir "app.py") },
+        @{ Name = "审计通知服务"; Path = (Join-Path $BackendDir "audit_service.py") },
+        @{ Name = "API 网关"; Path = (Join-Path $BackendDir "gateway.py") },
         @{ Name = "前端"; Path = (Join-Path $FrontendDir "index.html") },
         @{ Name = "桌面端"; Path = (Join-Path $DesktopDir "main.cjs") },
         @{ Name = "环境清单"; Path = (Join-Path $ProjectRoot "1、环境清单.txt") },
@@ -233,9 +308,9 @@ if ($Action -ne "menu") {
 while ($true) {
     Clear-Host
     Write-Host "==================================================" -ForegroundColor Blue
-    Write-Host "   高校课程项目协作与评审平台 V4.0" -ForegroundColor White
+    Write-Host "   高校课程项目协作与评审平台 V4.0（分布式演化版）" -ForegroundColor White
     Write-Host "==================================================" -ForegroundColor Blue
-    Write-Host "  1. 启动网页版"
+    Write-Host "  1. 启动网页版（网关 8000 + 核心 5000 + 审计 5001）"
     Write-Host "  2. 启动桌面版"
     Write-Host "  3. 安装或更新运行环境"
     Write-Host "  4. 检查环境"

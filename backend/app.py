@@ -13,6 +13,7 @@ import sys
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
+import requests
 
 from flask import Flask, Response, g, jsonify, render_template, request, send_file, session
 from openpyxl import Workbook
@@ -45,6 +46,7 @@ ALLOWED_MIME_TYPES = {
 }
 DEMO_PASSWORD = os.environ.get("PLATFORM_DEMO_PASSWORD", "123456")
 PLATFORM_VERSION = "4.0.0"
+AUDIT_SERVICE_URL = os.environ.get("AUDIT_SERVICE_URL", "http://127.0.0.1:5001")
 
 
 def load_secret_key() -> str:
@@ -206,19 +208,22 @@ def protect_api():
 
 
 def audit(user_id: str, action: str, entity: str, entity_id: str, detail: str, project_id=None):
-    db = get_db()
-    created_at = now_iso()
-    previous = db.execute("SELECT entry_hash FROM audit_logs WHERE entry_hash IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
-    previous_hash = previous[0] if previous else "GENESIS"
-    payload = "|".join(str(item) for item in (previous_hash, user_id, action, entity, entity_id, detail, created_at, project_id or ""))
-    entry_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    db.execute(
-        """INSERT INTO audit_logs(
-               user_id,action,entity,entity_id,detail,created_at,project_id,previous_hash,entry_hash
-           ) VALUES(?,?,?,?,?,?,?,?,?)""",
-        (user_id, action, entity, str(entity_id), detail, created_at, project_id, previous_hash, entry_hash),
-    )
-
+    try:
+        response = requests.post(
+            f"{AUDIT_SERVICE_URL}/internal/audit",
+            json={
+                "user_id": user_id,
+                "action": action,
+                "entity": entity,
+                "entity_id": str(entity_id),
+                "detail": detail,
+                "project_id": project_id,
+            },
+            timeout=2,
+        )
+        response.raise_for_status()
+    except requests.RequestException:
+        app.logger.warning("审计服务调用失败，已降级跳过", exc_info=True)
 
 def verify_audit_chain():
     entries = rows(
@@ -244,10 +249,21 @@ def verify_audit_chain():
 
 
 def notify(user_id: str, title: str, content: str, kind="info", target_page="overview"):
-    get_db().execute(
-        "INSERT INTO notifications(user_id, title, content, is_read, created_at, kind, target_page) VALUES(?,?,?,?,?,?,?)",
-        (user_id, title, content, 0, now_iso(), kind, target_page),
-    )
+    try:
+        response = requests.post(
+            f"{AUDIT_SERVICE_URL}/internal/notify",
+            json={
+                "user_id": user_id,
+                "title": title,
+                "content": content,
+                "kind": kind,
+                "target_page": target_page,
+            },
+            timeout=2,
+        )
+        response.raise_for_status()
+    except requests.RequestException:
+        app.logger.warning("通知服务调用失败，已降级跳过", exc_info=True)
 
 
 def parse_deadline(value: str) -> datetime:
@@ -287,13 +303,22 @@ def ensure_project_writable(project_id: int):
 
 
 def notify_once(event_key: str, user_id: str, title: str, content: str, kind="info", target_page="overview"):
-    db = get_db()
-    inserted = db.execute(
-        "INSERT OR IGNORE INTO notification_events(event_key,created_at) VALUES(?,?)",
-        (event_key, now_iso()),
-    )
-    if inserted.rowcount:
-        notify(user_id, title, content, kind, target_page)
+    try:
+        response = requests.post(
+            f"{AUDIT_SERVICE_URL}/internal/notify",
+            json={
+                "user_id": user_id,
+                "title": title,
+                "content": content,
+                "kind": kind,
+                "target_page": target_page,
+                "event_key": event_key,
+            },
+            timeout=2,
+        )
+        response.raise_for_status()
+    except requests.RequestException:
+        app.logger.warning("通知服务调用失败，已降级跳过", exc_info=True)
 
 
 def sync_deadline_notifications(user):
@@ -1152,6 +1177,18 @@ def change_password():
     db.commit()
     return jsonify({"ok": True, "message": "密码修改成功"})
 
+def fetch_notifications(user_id: str):
+    try:
+        response = requests.get(
+            f"{AUDIT_SERVICE_URL}/internal/notifications",
+            params={"user_id": user_id, "limit": 20},
+            timeout=2,
+        )
+        response.raise_for_status()
+        return response.json().get("items", [])
+    except requests.RequestException:
+        return []
+
 @app.get("/api/bootstrap")
 def bootstrap():
     user = current_user()
@@ -1280,25 +1317,28 @@ def bootstrap():
                         "individual_score": own_grade["individual_score"],
                     }
                 ]
-        if user["role"] == "admin":
-            visible_logs = rows(
-                """SELECT l.*,u.name AS user_name,u.role AS user_role,p.title AS project_title
-                   FROM audit_logs l JOIN users u ON u.id=l.user_id
-                   LEFT JOIN projects p ON p.id=l.project_id
-                   ORDER BY l.id DESC LIMIT 100"""
-            )
-        elif user["role"] in ("teacher", "assistant"):
-            visible_logs = rows(
-                """SELECT l.*,u.name AS user_name,u.role AS user_role FROM audit_logs l JOIN users u ON u.id=l.user_id
-                   WHERE l.project_id=? OR (l.project_id IS NULL AND l.entity_id=?) ORDER BY l.id DESC LIMIT 100""",
-                (active_id, str(active_id)),
-            )
-        elif user["role"] == "student":
-            visible_logs = rows(
-                """SELECT l.*,u.name AS user_name,u.role AS user_role FROM audit_logs l JOIN users u ON u.id=l.user_id
-                   WHERE l.project_id=? AND l.user_id=? ORDER BY l.id DESC LIMIT 100""",
-                (active_id, user["id"]),
-            )
+        try:
+            if user["role"] == "admin":
+                log_resp = requests.get(
+                    f"{AUDIT_SERVICE_URL}/internal/audit-logs",
+                    params={"limit": 100},
+                    timeout=2,
+                )
+            elif user["role"] in ("teacher", "assistant"):
+                log_resp = requests.get(
+                    f"{AUDIT_SERVICE_URL}/internal/audit-logs",
+                    params={"project_id": active_id, "limit": 100},
+                    timeout=2,
+                )
+            else:
+                log_resp = requests.get(
+                    f"{AUDIT_SERVICE_URL}/internal/audit-logs",
+                    params={"project_id": active_id, "user_id": user["id"], "limit": 100},
+                    timeout=2,
+                )
+            visible_logs = log_resp.json().get("items", [])
+        except requests.RequestException:
+            visible_logs = []
             visible_logs = rows(
                 """SELECT l.*,u.name AS user_name,u.role AS user_role FROM audit_logs l JOIN users u ON u.id=l.user_id
                    WHERE l.project_id=? AND l.user_id=? ORDER BY l.id DESC LIMIT 100""",
@@ -1326,7 +1366,7 @@ def bootstrap():
             "submissions": submissions,
             "my_team": my_team,
             "review_targets": review_targets,
-            "notifications": rows("SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 20", (user["id"],)),
+            "notifications": fetch_notifications(user["id"]),
             "logs": visible_logs,
             "join_requests": visible_join_requests(active["id"], user) if active else [],
             "member_tasks": visible_member_tasks(active["id"], user) if active else [],
@@ -2684,21 +2724,40 @@ def resolve_grade_appeal(appeal_id: int):
 
 @app.post("/api/notifications/<int:notification_id>/read")
 def mark_notification_read(notification_id: int):
-    user = current_user()
-    db = get_db()
-    result = db.execute("UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?", (notification_id, user["id"]))
-    db.commit()
-    if result.rowcount == 0:
+    current_user()
+    try:
+        response = requests.post(
+            f"{AUDIT_SERVICE_URL}/api/notifications/{notification_id}/read",
+            cookies=request.cookies,
+            timeout=2,
+        )
+    except requests.RequestException:
+        return abort_json("通知服务暂时不可用", 503)
+    if response.status_code == 404:
         return abort_json("通知不存在", 404)
+    if not response.ok:
+        return abort_json("通知状态更新失败", response.status_code)
     return jsonify({"ok": True, "message": "通知已读"})
 
 
 @app.get("/api/admin/audit-logs")
 def admin_audit_logs():
-    user, error = require_role("admin")
+    _, error = require_role("admin")
     if error:
         return error
-
+    try:
+        response = requests.get(
+            f"{AUDIT_SERVICE_URL}/api/admin/audit-logs",
+            params=request.args,
+            cookies=request.cookies,
+            timeout=3,
+        )
+        if not response.ok:
+            return abort_json("审计日志查询失败", response.status_code)
+        return jsonify(response.json())
+    except requests.RequestException:
+        return abort_json("审计服务暂时不可用", 503)
+    
     page = max(1, request.args.get("page", 1, type=int) or 1)
     page_size = request.args.get("page_size", 50, type=int) or 50
     page_size = max(1, min(100, page_size))
@@ -2782,13 +2841,21 @@ def admin_audit_logs():
             "actions": rows("SELECT DISTINCT action FROM audit_logs ORDER BY action"),
         }
     )
+@app.get("/api/audit/verify")
 def verify_audit_log():
-    user, error = require_role("admin")
+    _, error = require_role("admin")
     if error:
         return error
-    valid, broken_id = verify_audit_chain()
-    return jsonify({"ok": True, "valid": valid, "broken_log_id": broken_id, "message": "审计链完整" if valid else f"审计链在日志 #{broken_id} 处校验失败"})
-
+    try:
+        response = requests.get(
+            f"{AUDIT_SERVICE_URL}/api/audit/verify",
+            cookies=request.cookies,
+            timeout=3,
+        )
+        response.raise_for_status()
+        return jsonify(response.json())
+    except requests.RequestException:
+        return abort_json("审计服务暂时不可用", 503)
 
 @app.post("/api/admin/backup")
 def create_database_backup():
@@ -2810,9 +2877,16 @@ def create_database_backup():
 
 @app.post("/api/notifications/read-all")
 def mark_all_notifications_read():
-    user = current_user()
-    get_db().execute("UPDATE notifications SET is_read=1 WHERE user_id=?", (user["id"],))
-    get_db().commit()
+    current_user()
+    try:
+        response = requests.post(
+            f"{AUDIT_SERVICE_URL}/api/notifications/read-all",
+            cookies=request.cookies,
+            timeout=2,
+        )
+        response.raise_for_status()
+    except requests.RequestException:
+        return abort_json("通知服务暂时不可用", 503)
     return jsonify({"ok": True, "message": "已全部标为已读"})
 
 
